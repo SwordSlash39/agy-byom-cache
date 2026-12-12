@@ -777,10 +777,13 @@ func (s *Server) executeOpenAITarget(
 		Model:              target.Model,
 		Stream:             isStream,
 		EffortOverride:     target.EffortOverride,
+		PromptCache:        cfg.Routing.PromptCacheControl,
+		SkipCache:          target.SkipCache || target.Reason == "background-guard",
 		TargetRef:          target.Ref,
 		ChatEndpoint:       endpoint,
 		ApproxInputTokens:  approxInputTokens,
 		GoogleOpenAICompat: isGoogleOpenAICompatBase(baseURL),
+		OpenRouter:         protocol.IsOpenRouterURL(baseURL),
 	})
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err

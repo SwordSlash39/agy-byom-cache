@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -205,5 +206,99 @@ func TestServerHTTPClientHonorsProxyEnvWhenUnset(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestOpenRouterProxyInjectsCacheControlAndForwardsCachedTokens(t *testing.T) {
+	home := t.TempDir()
+	isolateServerTestUserEnv(t, home)
+
+	cfgPath := filepath.Join(home, ".config", "agy-byom", "config.json")
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Routing.PromptCacheControl = true
+	cfg.Providers = []config.ProviderConfig{{
+		ID:       "openrouter",
+		Name:     "OpenRouter",
+		API:      "openai-compatible",
+		AuthType: "bearer",
+		BaseURL:  "https://openrouter.ai/api/v1",
+		APIKey:   config.NewSecret("sk-or-test-key"),
+		Enabled:  true,
+		Models: []config.ModelConfig{{
+			ID:      "anthropic/claude-sonnet-4.5",
+			Enabled: true,
+		}},
+	}}
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	tel := telemetry.NewStore(filepath.Join(home, ".config", "agy-byom", "data"))
+	srv := New(store, tel)
+
+	var seenCacheControl bool
+	srv.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != "https://openrouter.ai/api/v1/chat/completions" {
+			t.Fatalf("unexpected upstream URL: %s", req.URL.String())
+		}
+		rawReq, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rawReq, &body); err != nil {
+			t.Fatalf("decode outgoing OpenRouter request: %v", err)
+		}
+		if cc, ok := body["cache_control"].(map[string]any); ok && cc["type"] == "ephemeral" {
+			seenCacheControl = true
+		} else {
+			t.Fatalf("missing top-level cache_control={type:ephemeral} in %s", rawReq)
+		}
+
+		sse := strings.Join([]string{
+			`data: {"id":"gen-or-1","choices":[{"index":0,"delta":{"content":"hello"}}]}`,
+			`data: {"id":"gen-or-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5000,"completion_tokens":50,"total_tokens":5050,"prompt_tokens_details":{"cached_tokens":4096,"cache_write_tokens":0}}}`,
+			`data: [DONE]`,
+			"",
+		}, "\n")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	})
+
+	gReqBody := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	httpReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:24180/v1beta/models/anthropic/claude-sonnet-4.5:streamGenerateContent?alt=sse", strings.NewReader(gReqBody))
+	httpReq.Host = "127.0.0.1:24180"
+	httpReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	srv.Handler().ServeHTTP(rec, httpReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !seenCacheControl {
+		t.Fatal("upstream did not observe top-level cache_control")
+	}
+
+	respStr := rec.Body.String()
+	if !strings.Contains(respStr, `"cachedContentTokenCount":4096`) || !strings.Contains(respStr, `"promptTokenCount":5000`) {
+		t.Fatalf("expected cachedContentTokenCount=4096 and promptTokenCount=5000 in SSE response, got:\n%s", respStr)
+	}
+
+	snap := tel.Summary(10)
+	if snap.TotalCacheRead != 4096 {
+		t.Fatalf("expected telemetry TotalCacheRead=4096, got %d", snap.TotalCacheRead)
 	}
 }

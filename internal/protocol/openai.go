@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,17 +17,18 @@ import (
 
 // OpenAIRequest models an OpenAI-compatible /v1/chat/completions request.
 type OpenAIRequest struct {
-	Model               string               `json:"model"`
-	Messages            []OpenAIMessage      `json:"messages"`
-	Tools               []OpenAITool         `json:"tools,omitempty"`
-	ToolChoice          any                  `json:"tool_choice,omitempty"`
-	Stream              bool                 `json:"stream,omitempty"`
-	StreamOptions       *OpenAIStreamOptions `json:"stream_options,omitempty"`
-	MaxCompletionTokens int                  `json:"max_completion_tokens,omitempty"`
-	Temperature         *float64             `json:"temperature,omitempty"`
-	TopP                *float64             `json:"top_p,omitempty"`
-	Stop                []string             `json:"stop,omitempty"`
-	ReasoningEffort     string               `json:"reasoning_effort,omitempty"`
+	Model               string                 `json:"model"`
+	Messages            []OpenAIMessage        `json:"messages"`
+	Tools               []OpenAITool           `json:"tools,omitempty"`
+	ToolChoice          any                    `json:"tool_choice,omitempty"`
+	Stream              bool                   `json:"stream,omitempty"`
+	StreamOptions       *OpenAIStreamOptions   `json:"stream_options,omitempty"`
+	MaxCompletionTokens int                    `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64               `json:"temperature,omitempty"`
+	TopP                *float64               `json:"top_p,omitempty"`
+	Stop                []string               `json:"stop,omitempty"`
+	ReasoningEffort     string                 `json:"reasoning_effort,omitempty"`
+	CacheControl        *AnthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 type OpenAIStreamOptions struct {
@@ -189,7 +191,67 @@ type OpenAIUsage struct {
 }
 
 type OpenAIPromptDetails struct {
-	CachedTokens int `json:"cached_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+}
+
+// IsOpenRouterURL reports whether rawURL targets openrouter.ai (or a subdomain).
+func IsOpenRouterURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+}
+
+// supportsOpenRouterCacheControl reports whether an OpenRouter model ID supports
+// OpenRouter prompt caching via cache_control (Anthropic Claude models and
+// documented explicit-cache Qwen/DeepSeek models).
+func supportsOpenRouterCacheControl(modelID string) bool {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	id = strings.TrimPrefix(id, "~")
+	if base, _, ok := strings.Cut(id, ":"); ok {
+		id = base
+	}
+	if strings.HasPrefix(id, "anthropic/") {
+		return true
+	}
+	switch id {
+	case "deepseek/deepseek-v3.2",
+		"qwen/qwen3-max",
+		"qwen/qwen-plus",
+		"qwen/qwen3.6-plus",
+		"qwen/qwen3-coder-plus",
+		"qwen/qwen3-coder-flash":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyOpenAIUsage(dst *UsageSnapshot, src *OpenAIUsage) {
+	if dst == nil || src == nil {
+		return
+	}
+	dst.InputTokens = src.PromptTokens
+	dst.OutputTokens = src.CompletionTokens
+	if src.PromptTokensDetails != nil && src.PromptTokensDetails.CachedTokens > 0 {
+		dst.CacheReadTokens = src.PromptTokensDetails.CachedTokens
+	} else if src.PromptCacheHitTokens > 0 {
+		dst.CacheReadTokens = src.PromptCacheHitTokens
+	}
+	if src.PromptTokensDetails != nil && src.PromptTokensDetails.CacheWriteTokens > 0 {
+		dst.CacheCreationToken = src.PromptTokensDetails.CacheWriteTokens
+	}
+	cachedTotal := dst.CacheReadTokens + dst.CacheCreationToken
+	if cachedTotal > 0 {
+		if dst.InputTokens >= cachedTotal {
+			dst.InputTokens -= cachedTotal
+		} else {
+			dst.InputTokens = 0
+		}
+	}
 }
 
 // GeminiToOpenAI translates a Gemini GenerateContentRequest to an OpenAI-compatible
@@ -213,6 +275,11 @@ func GeminiToOpenAI(req *GeminiRequest, opts TranslateOptions) (*OpenAIRequest, 
 	}
 	if opts.Stream {
 		out.StreamOptions = &OpenAIStreamOptions{IncludeUsage: true}
+	}
+	if (opts.OpenRouter || IsOpenRouterURL(opts.ChatEndpoint)) &&
+		opts.PromptCache && !opts.SkipCache &&
+		supportsOpenRouterCacheControl(opts.Model.ID) {
+		out.CacheControl = &AnthropicCacheControl{Type: "ephemeral"}
 	}
 
 	// 1. Keep the IDE instruction before model-specific guidance.
@@ -540,18 +607,7 @@ func OpenAIUnaryToGemini(resp *OpenAIResponse, modelLabel string, extras ...any)
 	}
 	var usage UsageSnapshot
 	usage.ResponseID = resp.ID
-	if resp.Usage != nil {
-		usage.InputTokens = resp.Usage.PromptTokens
-		usage.OutputTokens = resp.Usage.CompletionTokens
-		if resp.Usage.PromptTokensDetails != nil && resp.Usage.PromptTokensDetails.CachedTokens > 0 {
-			usage.CacheReadTokens = resp.Usage.PromptTokensDetails.CachedTokens
-		} else if resp.Usage.PromptCacheHitTokens > 0 {
-			usage.CacheReadTokens = resp.Usage.PromptCacheHitTokens
-		}
-		if usage.CacheReadTokens > 0 && usage.InputTokens >= usage.CacheReadTokens {
-			usage.InputTokens -= usage.CacheReadTokens
-		}
-	}
+	applyOpenAIUsage(&usage, resp.Usage)
 
 	var parts []GeminiPart
 	finish := "STOP"
@@ -672,18 +728,7 @@ func StreamOpenAIToGemini(src io.Reader, modelLabel string, emitChunk func(*Gemi
 		if ev.ID != "" {
 			usage.ResponseID = ev.ID
 		}
-		if ev.Usage != nil {
-			usage.InputTokens = ev.Usage.PromptTokens
-			usage.OutputTokens = ev.Usage.CompletionTokens
-			if ev.Usage.PromptTokensDetails != nil && ev.Usage.PromptTokensDetails.CachedTokens > 0 {
-				usage.CacheReadTokens = ev.Usage.PromptTokensDetails.CachedTokens
-			} else if ev.Usage.PromptCacheHitTokens > 0 {
-				usage.CacheReadTokens = ev.Usage.PromptCacheHitTokens
-			}
-			if usage.CacheReadTokens > 0 && usage.InputTokens >= usage.CacheReadTokens {
-				usage.InputTokens -= usage.CacheReadTokens
-			}
-		}
+		applyOpenAIUsage(&usage, ev.Usage)
 		if len(ev.Choices) == 0 {
 			continue
 		}

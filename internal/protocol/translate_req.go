@@ -22,6 +22,7 @@ type TranslateOptions struct {
 	PromptCacheKey    string       // Optional cache key for OpenAI Responses / OpenAI endpoints
 	ReplayCache       *ReplayCache // Optional replay/signature cache; nil uses DefaultReplayCache
 	OfficialAnthropic bool         // True when targeting api.anthropic.com directly
+	OpenRouter        bool         // True when targeting openrouter.ai (enables top-level cache_control on supported models)
 	// GoogleOpenAICompat is true when the target is Google's OpenAI-compatible
 	// surface (generativelanguage.googleapis.com/v1beta/openai). That endpoint
 	// validates the Gemini thought signature carried on every tool call, so the

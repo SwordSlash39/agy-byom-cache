@@ -900,3 +900,209 @@ func TestChatToolCallIgnoresOtherExtraContentFormats(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenRouterTopLevelCacheControl(t *testing.T) {
+	req := &GeminiRequest{
+		SystemInstruction: &GeminiContent{Parts: []GeminiPart{{Text: "Be concise."}}},
+		Contents:          []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "Hello"}}}},
+	}
+
+	cases := []struct {
+		name      string
+		modelID   string
+		endpoint  string
+		opts      TranslateOptions
+		wantCache bool
+	}{
+		{
+			name:      "anthropic sonnet on openrouter",
+			modelID:   "anthropic/claude-sonnet-4.5",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: true,
+		},
+		{
+			name:      "anthropic haiku on openrouter",
+			modelID:   "anthropic/claude-haiku-5.5",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: true,
+		},
+		{
+			name:      "anthropic tilde alias on openrouter",
+			modelID:   "~anthropic/claude-sonnet-latest",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: true,
+		},
+		{
+			name:      "anthropic nitro variant on openrouter",
+			modelID:   "anthropic/claude-opus-4.6:nitro",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: true,
+		},
+		{
+			name:      "qwen explicit cache model on openrouter",
+			modelID:   "qwen/qwen3-coder-plus",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: true,
+		},
+		{
+			name:      "deepseek v3.2 on openrouter",
+			modelID:   "deepseek/deepseek-v3.2",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: true,
+		},
+		{
+			name:      "subdomain api.openrouter.ai",
+			modelID:   "anthropic/claude-sonnet-4.5",
+			endpoint:  "https://api.openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: true,
+		},
+		{
+			name:      "non-openrouter endpoint omitted",
+			modelID:   "anthropic/claude-sonnet-4.5",
+			endpoint:  "https://api.openai.com/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: false,
+		},
+		{
+			name:      "openai model on openrouter omitted",
+			modelID:   "openai/gpt-4.1",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: false,
+		},
+		{
+			name:      "llama model on openrouter omitted",
+			modelID:   "meta-llama/llama-3.3-70b-instruct",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: false,
+		},
+		{
+			name:      "qwen snapshot without explicit cache omitted",
+			modelID:   "qwen/qwen3.5-plus-02-15",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true},
+			wantCache: false,
+		},
+		{
+			name:      "skip cache omits cache_control",
+			modelID:   "anthropic/claude-sonnet-4.5",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: true, SkipCache: true},
+			wantCache: false,
+		},
+		{
+			name:      "prompt cache disabled omits cache_control",
+			modelID:   "anthropic/claude-sonnet-4.5",
+			endpoint:  "https://openrouter.ai/api/v1/chat/completions",
+			opts:      TranslateOptions{PromptCache: false},
+			wantCache: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.opts
+			opts.Model = config.ModelConfig{ID: tc.modelID}
+			opts.ChatEndpoint = tc.endpoint
+			oReq, err := GeminiToOpenAI(req, opts)
+			if err != nil {
+				t.Fatalf("GeminiToOpenAI: %v", err)
+			}
+			wire, err := json.Marshal(oReq)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(wire, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			cc, hasCC := decoded["cache_control"].(map[string]any)
+			if tc.wantCache {
+				if !hasCC || cc["type"] != "ephemeral" {
+					t.Fatalf("expected top-level cache_control={type:ephemeral}, got %s", wire)
+				}
+			} else if _, present := decoded["cache_control"]; present {
+				t.Fatalf("did not expect top-level cache_control, got %s", wire)
+			}
+		})
+	}
+}
+
+func TestOpenRouterUsageCachedTokensToGemini(t *testing.T) {
+	t.Run("unary cache hit", func(t *testing.T) {
+		resp := &OpenAIResponse{
+			ID: "gen-1",
+			Choices: []OpenAIChoice{{
+				Index:        0,
+				FinishReason: "stop",
+				Message:      &OpenAIRespMsg{Role: "assistant", Content: "ok"},
+			}},
+			Usage: &OpenAIUsage{
+				PromptTokens:     10339,
+				CompletionTokens: 60,
+				TotalTokens:      10399,
+				PromptTokensDetails: &OpenAIPromptDetails{
+					CachedTokens:     10318,
+					CacheWriteTokens: 0,
+				},
+			},
+		}
+		gResp, usage := OpenAIUnaryToGemini(resp, "openrouter/anthropic/claude-sonnet-4.5")
+		if usage.CacheReadTokens != 10318 || usage.InputTokens != 21 || usage.OutputTokens != 60 {
+			t.Fatalf("unexpected usage: %+v", usage)
+		}
+		if gResp.UsageMetadata == nil {
+			t.Fatal("missing UsageMetadata")
+		}
+		if gResp.UsageMetadata.CachedContentTokenCount != 10318 ||
+			gResp.UsageMetadata.PromptTokenCount != 10339 ||
+			gResp.UsageMetadata.CandidatesTokenCount != 60 ||
+			gResp.UsageMetadata.TotalTokenCount != 10399 {
+			t.Fatalf("unexpected UsageMetadata: %+v", gResp.UsageMetadata)
+		}
+		raw, err := json.Marshal(gResp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"cachedContentTokenCount":10318`) {
+			t.Fatalf("missing cachedContentTokenCount in %s", raw)
+		}
+	})
+
+	t.Run("stream cache read and write", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`data: {"id":"gen-2","choices":[{"index":0,"delta":{"content":"hi"}}]}`,
+			`data: {"id":"gen-2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12000,"completion_tokens":60,"total_tokens":12060,"prompt_tokens_details":{"cached_tokens":10000,"cache_write_tokens":1800}}}`,
+			`data: [DONE]`,
+		}, "\n")
+		var chunks []*GeminiResponse
+		usage, err := StreamOpenAIToGemini(strings.NewReader(sse), "openrouter/anthropic/claude-sonnet-4.5", func(c *GeminiResponse) error {
+			chunks = append(chunks, c)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("StreamOpenAIToGemini: %v", err)
+		}
+		if usage.InputTokens != 200 || usage.CacheReadTokens != 10000 || usage.CacheCreationToken != 1800 {
+			t.Fatalf("unexpected usage split: %+v", usage)
+		}
+		last := chunks[len(chunks)-1]
+		if last.UsageMetadata == nil {
+			t.Fatal("missing final UsageMetadata")
+		}
+		if last.UsageMetadata.PromptTokenCount != 12000 ||
+			last.UsageMetadata.CachedContentTokenCount != 10000 ||
+			last.UsageMetadata.CandidatesTokenCount != 60 ||
+			last.UsageMetadata.TotalTokenCount != 12060 {
+			t.Fatalf("unexpected final UsageMetadata: %+v", last.UsageMetadata)
+		}
+	})
+}
